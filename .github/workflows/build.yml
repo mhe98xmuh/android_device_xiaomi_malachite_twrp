@@ -27,6 +27,14 @@ jobs:
           sudo docker image prune --all --force || true
           df -h
 
+      - name: Set up 8GB Swap Space
+        run: |
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
@@ -72,7 +80,7 @@ jobs:
           source build/envsetup.sh
           export ALLOW_MISSING_DEPENDENCIES=true
           lunch twrp_malachite-ap2a-eng || lunch twrp_malachite-ap1a-eng || lunch twrp_malachite-trunk_staging-eng
-          mka vendorbootimage -j$(nproc --all)
+          mka vendorbootimage -j2
 
       - name: Upload Built vendor_boot.img
         uses: actions/upload-artifact@v4
