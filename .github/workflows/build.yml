@@ -1,6 +1,9 @@
 name: Build TWRP for Xiaomi malachite (MT6878)
 
 on:
+  push:
+    branches:
+      - A16
   workflow_dispatch:
     inputs:
       clean_build:
@@ -19,11 +22,11 @@ env:
   DEVICE: malachite
   VENDOR: xiaomi
   MANIFEST_URL: https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git
-  MANIFEST_BRANCH: twrp-12.1 # عدّلها إذا كنت تستخدم فرعاً أحدث (مثل twrp-14.1 أو orangefox)
+  MANIFEST_BRANCH: twrp-12.1
   DEVICE_TREE_URL: https://github.com/${{ github.repository }}.git
   DEVICE_TREE_BRANCH: ${{ github.ref_name }}
-  LUNCH_TARGET: twrp_malachite-eng # عدّلها إن كان لديك lunch combo آخر
-  BUILD_TARGET: vendorbootimage # أو bootimage / recoveryimage حسب شجرة جهازك
+  LUNCH_TARGET: twrp_malachite-eng
+  BUILD_TARGET: vendorbootimage
   WORKDIR: /home/runner/twrp
 
   # === ضبط استهلاك الموارد ===
@@ -53,10 +56,10 @@ jobs:
 
           # تفعيل Swap إضافي بحجم 4GB لتفادي قتل العمليات (OOM Kill) عند الربط
           sudo swapoff -a || true
-          sudo fallocate -l 4G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo fallocate -l 4G /swapfile_extra
+          sudo chmod 600 /swapfile_extra
+          sudo mkswap /swapfile_extra
+          sudo swapon /swapfile_extra
 
           echo "=== المساحة والذاكرة بعد التهيئة ==="
           df -h
@@ -107,16 +110,24 @@ jobs:
           git clone --depth=1 -b "${{ env.DEVICE_TREE_BRANCH }}" "${{ env.DEVICE_TREE_URL }}" \
             "${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}"
 
-      - name: 7. فحص المكتبات والملفات الناقصة في الشجرة قبل البناء
+      - name: 7. فحص الشجرة ومعالجة تعارض compression_with_xor.mk تلقائياً
         run: |
-          cd ${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}
+          TREE="${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}"
+          cd "$TREE"
           echo "=== ملفات الشجرة الأساسية ==="
           ls -la
+
           for f in AndroidProducts.mk BoardConfig.mk device.mk; do
             if [ ! -f "$f" ]; then
               echo "::warning::الملف $f غير موجود في جذر شجرة الجهاز — تأكد من مساره."
             fi
           done
+
+          # معالجة خطأ عدم وجود compression_with_xor.mk على فرع twrp-12.1
+          if [ ! -f "${{ env.WORKDIR }}/build/make/target/product/virtual_ab_ota/compression_with_xor.mk" ]; then
+            echo "=== إصلاح استدعاء virtual_ab_ota/compression_with_xor.mk ليتوافق مع twrp-12.1 ==="
+            grep -rl "compression_with_xor.mk" . | xargs -r sed -i 's|virtual_ab_ota/compression_with_xor\.mk|virtual_ab_ota.mk|g'
+          fi
 
       - name: 8. بدء البناء مع تسجيل كامل للأخطاء (build.log)
         id: build_step
@@ -132,7 +143,7 @@ jobs:
             mka clean
           fi
 
-          # تقليل عدد المهام إلى عدد الأنوية أو أقل بواحد عند محدودية الذاكرة
+          # تقليل عدد المهام لتفادي نفاد الذاكرة
           JOBS=$(nproc)
           [ "$JOBS" -gt 2 ] && JOBS=$((JOBS - 1)) || JOBS=1
           echo "بدء البناء باستخدام $JOBS مسار/مسارات..."
@@ -145,7 +156,7 @@ jobs:
         run: |
           LOG="${{ env.WORKDIR }}/build.log"
           if [ ! -f "$LOG" ]; then
-            echo "لم يُعثر على build.log"
+            echo "لم يُعثر على build.log — راجع خطأ lunch أو dumpvars في الخطوة 8."
             exit 0
           fi
 
