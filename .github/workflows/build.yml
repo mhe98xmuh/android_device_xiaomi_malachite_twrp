@@ -1,89 +1,186 @@
-name: Build Recovery (malachite)
+name: Build TWRP for Xiaomi malachite (MT6878)
 
 on:
   workflow_dispatch:
     inputs:
-      sync_branch:
-        description: 'TWRP Manifest Branch'
-        required: true
-        default: 'twrp-14.1'
-      device_tree_branch:
-        description: 'Your Device Tree Branch'
-        required: true
-        default: 'A16'
-  push:
-    branches:
-      - A16
-    paths:
-      - '.github/workflows/build.yml'
+      clean_build:
+        description: 'تنظيف مجلد out قبل البناء (true/false)'
+        required: false
+        default: 'false'
+        type: boolean
+      auto_fetch_missing_deps:
+        description: 'تحديث قاعدة apt-file وفحص المكتبات الناقصة تلقائياً'
+        required: false
+        default: 'true'
+        type: boolean
+
+env:
+  # === إعدادات المشروع — عدّلها حسب مستودعك ===
+  DEVICE: malachite
+  VENDOR: xiaomi
+  MANIFEST_URL: https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git
+  MANIFEST_BRANCH: twrp-12.1 # عدّلها إذا كنت تستخدم فرعاً أحدث (مثل twrp-14.1 أو orangefox)
+  DEVICE_TREE_URL: https://github.com/${{ github.repository }}.git
+  DEVICE_TREE_BRANCH: ${{ github.ref_name }}
+  LUNCH_TARGET: twrp_malachite-eng # عدّلها إن كان لديك lunch combo آخر
+  BUILD_TARGET: vendorbootimage # أو bootimage / recoveryimage حسب شجرة جهازك
+  WORKDIR: /home/runner/twrp
+
+  # === ضبط استهلاك الموارد ===
+  USE_CCACHE: 1
+  CCACHE_EXEC: /usr/bin/ccache
+  CCACHE_DIR: /home/runner/.ccache
+  CCACHE_MAXSIZE: 4G
+  LC_ALL: C
+  ALLOW_MISSING_DEPENDENCIES: true
 
 jobs:
   build:
     runs-on: ubuntu-22.04
-    steps:
-      - name: Free Disk Space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h
+    timeout-minutes: 120
 
-      - name: Set up 8GB Swap Space
+    steps:
+      - name: 1. تنظيف المساحة وتجهيز الذاكرة الافتراضية (منع استنزاف الموارد)
         run: |
-          sudo fallocate -l 8G /swapfile_extra
-          sudo chmod 600 /swapfile_extra
-          sudo mkswap /swapfile_extra
-          sudo swapon /swapfile_extra
+          echo "=== المساحة قبل التنظيف ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/share/boost
+          sudo docker image prune -af || true
+
+          # تفعيل Swap إضافي بحجم 4GB لتفادي قتل العمليات (OOM Kill) عند الربط
+          sudo swapoff -a || true
+          sudo fallocate -l 4G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+
+          echo "=== المساحة والذاكرة بعد التهيئة ==="
+          df -h
           free -h
 
-      - name: Install Build Dependencies
+      - name: 2. تثبيت جميع حزم ومكتبات البناء الأساسية
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev libwxgtk3.0-gtk3-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python-is-python3
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib git git-lfs \
+            gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev \
+            libelf-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc \
+            zip zlib1g-dev unzip python3 python3-pip python3-dev python-is-python3 \
+            device-tree-compiler cpio patchelf aria2 jq pkg-config file apt-file
 
-      - name: Configure Git & Repo
+      - name: 3. تهيئة قاعدة apt-file لجلب أي مكتبة ناقصة عند الشك
+        if: ${{ github.event.inputs.auto_fetch_missing_deps != 'false' }}
         run: |
-          git config --global user.name "mhe98xmuh"
-          git config --global user.email "mhe98xmuh@users.noreply.github.com"
-          mkdir -p ~/bin
-          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          sudo apt-file update || true
+
+      - name: 4. استرجاع ذاكرة ccache لتسريع البناء وتقليل الحمل
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-malachite-${{ hashFiles('.github/workflows/build.yml') }}
+          restore-keys: |
+            ccache-malachite-
+
+      - name: 5. تثبيت أداة repo ومزامنة السورس (--depth=1 لتوفير المساحة والوقت)
+        run: |
+          mkdir -p ~/bin ${{ env.WORKDIR }}
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
-          echo "$HOME/bin" >> $GITHUB_PATH
+          export PATH=~/bin:$PATH
 
-      - name: Initialize & Sync TWRP Manifest
-        run: |
-          mkdir -p ~/recovery
-          cd ~/recovery
-          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b ${{ github.event.inputs.sync_branch || 'twrp-14.1' }}
-          repo sync -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+          cd ${{ env.WORKDIR }}
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
 
-      - name: Clone Device Tree
-        run: |
-          cd ~/recovery
-          git clone https://github.com/${{ github.repository }}.git -b ${{ github.event.inputs.device_tree_branch || 'A16' }} device/xiaomi/malachite
+          repo init --depth=1 -u "${{ env.MANIFEST_URL }}" -b "${{ env.MANIFEST_BRANCH }}" --groups=all,-notdefault,-mips,-darwin,-x86
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j$(nproc)
 
-      - name: Set Default Language to English
+      - name: 6. جلب شجرة الجهاز (device/xiaomi/malachite)
         run: |
-          sed -i 's/TW_DEFAULT_LANGUAGE := id/TW_DEFAULT_LANGUAGE := en/g' ~/recovery/device/xiaomi/malachite/BoardConfig.mk
-          grep "TW_DEFAULT_LANGUAGE" ~/recovery/device/xiaomi/malachite/BoardConfig.mk
+          mkdir -p ${{ env.WORKDIR }}/device/${{ env.VENDOR }}
+          rm -rf ${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}
+          git clone --depth=1 -b "${{ env.DEVICE_TREE_BRANCH }}" "${{ env.DEVICE_TREE_URL }}" \
+            "${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}"
 
-      - name: Apply Device Tree Patches
+      - name: 7. فحص المكتبات والملفات الناقصة في الشجرة قبل البناء
         run: |
-          cd ~/recovery/bootable/recovery
-          for p in ~/recovery/device/xiaomi/malachite/patches/*.patch; do
-            echo "Applying patch: $p"
-            git apply --check "$p" && git apply "$p" || echo "Patch skipped or already applied: $p"
+          cd ${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}
+          echo "=== ملفات الشجرة الأساسية ==="
+          ls -la
+          for f in AndroidProducts.mk BoardConfig.mk device.mk; do
+            if [ ! -f "$f" ]; then
+              echo "::warning::الملف $f غير موجود في جذر شجرة الجهاز — تأكد من مساره."
+            fi
           done
 
-      - name: Build Vendor Boot Image
+      - name: 8. بدء البناء مع تسجيل كامل للأخطاء (build.log)
+        id: build_step
         run: |
-          cd ~/recovery
-          source build/envsetup.sh
-          export ALLOW_MISSING_DEPENDENCIES=true
-          lunch twrp_malachite-ap2a-eng || lunch twrp_malachite-ap1a-eng || lunch twrp_malachite-trunk_staging-eng
-          mka vendorbootimage -j2
+          cd ${{ env.WORKDIR }}
+          export CCACHE_DIR="${{ env.CCACHE_DIR }}"
+          ccache -M ${{ env.CCACHE_MAXSIZE }} || true
 
-      - name: Upload Built vendor_boot.img
+          source build/envsetup.sh
+          lunch "${{ env.LUNCH_TARGET }}"
+
+          if [ "${{ github.event.inputs.clean_build }}" == "true" ]; then
+            mka clean
+          fi
+
+          # تقليل عدد المهام إلى عدد الأنوية أو أقل بواحد عند محدودية الذاكرة
+          JOBS=$(nproc)
+          [ "$JOBS" -gt 2 ] && JOBS=$((JOBS - 1)) || JOBS=1
+          echo "بدء البناء باستخدام $JOBS مسار/مسارات..."
+
+          set -o pipefail
+          mka "${{ env.BUILD_TARGET }}" -j"$JOBS" 2>&1 | tee "${{ env.WORKDIR }}/build.log"
+
+      - name: 9. تحليل تلقائي للمكتبات الناقصة في حال فشل البناء
+        if: failure()
+        run: |
+          LOG="${{ env.WORKDIR }}/build.log"
+          if [ ! -f "$LOG" ]; then
+            echo "لم يُعثر على build.log"
+            exit 0
+          fi
+
+          echo "=== البحث عن ملفات ترويسة (.h) أو مكتبات (.so) ناقصة ==="
+          grep -Eo "fatal error: [^:]+: No such file or directory|cannot find -l[^ ]+|error while loading shared libraries: [^:]+" "$LOG" | sort -u > /tmp/missing_deps.txt || true
+
+          if [ -s /tmp/missing_deps.txt ]; then
+            cat /tmp/missing_deps.txt
+            echo "=== اقتراح الحزم المقابلة عبر apt-file ==="
+            while IFS= read -r line; do
+              target=$(echo "$line" | sed -E 's/.*fatal error: ([^:]+):.*/\1/; s/.*cannot find -l([^ ]+).*/lib\1.so/; s/.*shared libraries: ([^:]+):.*/\1/')
+              echo "-> البحث عن: $target"
+              apt-file search "$target" | head -n 5 || true
+            done < /tmp/missing_deps.txt
+          else
+            echo "لم يتم رصد نقص مباشر في مكتبات النظام (.h / .so). راجع build.log."
+          fi
+
+      - name: 10. رفع الصورة الناتجة (vendor_boot.img) كـ Artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: malachite-vendor_boot
-          path: ~/recovery/out/target/product/malachite/vendor_boot.img
+          name: twrp-${{ env.DEVICE }}-${{ env.BUILD_TARGET }}
+          path: |
+            ${{ env.WORKDIR }}/out/target/product/${{ env.DEVICE }}/vendor_boot.img
+            ${{ env.WORKDIR }}/out/target/product/${{ env.DEVICE }}/recovery.img
+            ${{ env.WORKDIR }}/out/target/product/${{ env.DEVICE }}/boot.img
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: 11. رفع سجل البناء (build.log) عند الفشل لتشخيص أي اعتمادية ناقصة
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ env.DEVICE }}
+          path: ${{ env.WORKDIR }}/build.log
+          if-no-files-found: ignore
+          retention-days: 7
