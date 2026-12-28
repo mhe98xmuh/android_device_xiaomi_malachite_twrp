@@ -43,8 +43,8 @@ jobs:
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo rm -rf /usr/local/share/boost
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo docker image prune -af || true
 
           sudo swapoff -a || true
@@ -129,7 +129,114 @@ jobs:
           set -o pipefail
           mka "${{ env.BUILD_TARGET }}" -j"$JOBS" 2>&1 | tee "${{ env.WORKDIR }}/build.log"
 
-      - name: 8. تحليل تلقائي للمكتبات الناقصة في حال فشل البناء
+      - name: 8. إعادة حزم vendor_boot.img بشظيتين (PLATFORM + RECOVERY)
+        if: success()
+        run: |
+          set -e
+          cd ${{ env.WORKDIR }}
+
+          OUT_IMG="out/target/product/${{ env.DEVICE }}/vendor_boot.img"
+          DTB_FILE="device/${{ env.VENDOR }}/${{ env.DEVICE }}/prebuilt/dtb"
+          PLAT_RAMDISK="device/${{ env.VENDOR }}/${{ env.DEVICE }}/prebuilt/platform_ramdisk.bin"
+          WORK_DIR="/tmp/vb_repack"
+          rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
+
+          if [ -f "system/tools/mkbootimg/mkbootimg.py" ]; then
+            MKBOOTIMG="python3 system/tools/mkbootimg/mkbootimg.py"
+          elif [ -x "out/host/linux-x86/bin/mkbootimg" ]; then
+            MKBOOTIMG="out/host/linux-x86/bin/mkbootimg"
+          else
+            echo "ERROR: mkbootimg not found!"
+            exit 1
+          fi
+
+          if [ ! -f "$PLAT_RAMDISK" ]; then
+            echo "ERROR: Missing $PLAT_RAMDISK"
+            exit 1
+          fi
+
+          # 1. استخراج رامديسك TWRP من vendor_boot.img المبني
+          python3 - "$OUT_IMG" "$WORK_DIR/twrp_raw.ramdisk" <<'EOF'
+          import sys, struct
+          def align(x, p): return (x + p - 1) // p * p
+          with open(sys.argv[1], "rb") as f:
+              hdr = f.read(2128)
+              _, page_sz, _, _, v_ramdisk_sz = struct.unpack("<5I", hdr[8:28])
+              hdr_sz = struct.unpack("<I", hdr[2096:2100])[0]
+              f.seek(align(hdr_sz, page_sz))
+              data = f.read(v_ramdisk_sz)
+          with open(sys.argv[2], "wb") as out:
+              out.write(data)
+          print(f"Extracted TWRP ramdisk: {len(data)} bytes")
+          EOF
+
+          # 2. تقليل حجم شظية RECOVERY لتتناسب مع حد 64MB بجانب شظية PLATFORM
+          PLAT_SZ=$(stat -c%s "$PLAT_RAMDISK")
+          MAX_REC_SZ=$((66500000 - PLAT_SZ))
+          REC_RAMDISK="$WORK_DIR/twrp_raw.ramdisk"
+          REC_SZ=$(stat -c%s "$REC_RAMDISK")
+
+          if [ "$REC_SZ" -gt "$MAX_REC_SZ" ]; then
+            echo "TWRP ramdisk ($REC_SZ) exceeds limit ($MAX_REC_SZ). Recompressing..."
+            lz4 -d -f "$REC_RAMDISK" "$WORK_DIR/twrp.cpio" || gzip -d -c "$REC_RAMDISK" > "$WORK_DIR/twrp.cpio"
+            lz4 -9 -l -f "$WORK_DIR/twrp.cpio" "$WORK_DIR/twrp_lz4.ramdisk"
+            REC_RAMDISK="$WORK_DIR/twrp_lz4.ramdisk"
+            REC_SZ=$(stat -c%s "$REC_RAMDISK")
+            echo "After lz4 -9 -l: $REC_SZ bytes"
+
+            if [ "$REC_SZ" -gt "$MAX_REC_SZ" ]; then
+              echo "Still too large; trying gzip -9..."
+              gzip -9 -c "$WORK_DIR/twrp.cpio" > "$WORK_DIR/twrp_gz.ramdisk"
+              REC_RAMDISK="$WORK_DIR/twrp_gz.ramdisk"
+              REC_SZ=$(stat -c%s "$REC_RAMDISK")
+              echo "After gzip -9: $REC_SZ bytes"
+            fi
+          fi
+
+          # 3. إعادة حزم vendor_boot.img بشظيتين: PLATFORM + RECOVERY
+          $MKBOOTIMG \
+            --header_version 4 \
+            --pagesize 4096 \
+            --base 0x3FFF8000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x26F08000 \
+            --tags_offset 0x07C88000 \
+            --dtb_offset 0x07C88000 \
+            --dtb "$DTB_FILE" \
+            --vendor_cmdline "bootopt=64S3,32N2,64N2 androidboot.selinux=permissive" \
+            --ramdisk_type platform --ramdisk_name "" --vendor_ramdisk_fragment "$PLAT_RAMDISK" \
+            --ramdisk_type recovery --ramdisk_name "recovery" --vendor_ramdisk_fragment "$REC_RAMDISK" \
+            --vendor_boot "$OUT_IMG"
+
+          # 4. التحقق الصارم من الحجم النهائي وجدول الشظايا
+          FINAL_SZ=$(stat -c%s "$OUT_IMG")
+          echo "Final vendor_boot.img size: $FINAL_SZ bytes (Limit: 67108864)"
+          if [ "$FINAL_SZ" -gt 67108864 ]; then
+            echo "ERROR: vendor_boot.img exceeds 64MB partition limit!"
+            exit 1
+          fi
+
+          python3 - "$OUT_IMG" <<'EOF'
+          import sys, struct
+          TYPES = {0: "NONE", 1: "PLATFORM", 2: "RECOVERY", 3: "DLKM"}
+          def align(x, p): return (x + p - 1) // p * p
+          with open(sys.argv[1], "rb") as f:
+              hdr = f.read(2128)
+              ver, page_sz, _, _, v_ramdisk_sz = struct.unpack("<5I", hdr[8:28])
+              hdr_sz, dtb_sz, _ = struct.unpack("<IIQ", hdr[2096:2112])
+              tbl_sz, tbl_num, tbl_ent_sz, bootcfg_sz = struct.unpack("<4I", hdr[2112:2128])
+              print(f"=== REPACKED (v{ver}) ===")
+              print(f"RamdiskTable: entries={tbl_num}, size={tbl_sz} | BootconfigSize={bootcfg_sz}")
+              off_tbl = align(hdr_sz, page_sz) + align(v_ramdisk_sz, page_sz) + align(dtb_sz, page_sz)
+              f.seek(off_tbl)
+              for i in range(tbl_num):
+                  ent = f.read(tbl_ent_sz)
+                  r_sz, r_off, r_type = struct.unpack("<3I", ent[:12])
+                  r_name = ent[12:44].split(b"\x00", 1)[0].decode("utf-8", "ignore")
+                  print(f"  [{i}] type={TYPES.get(r_type, r_type)} name={r_name!r} size={r_sz} offset={r_off}")
+          EOF
+
+      - name: 9. تحليل تلقائي للمكتبات الناقصة في حال فشل البناء
         if: failure()
         run: |
           LOG="${{ env.WORKDIR }}/build.log"
@@ -151,7 +258,7 @@ jobs:
             echo "لم يتم رصد نقص مباشر في مكتبات النظام (.h / .so). راجع build.log."
           fi
 
-      - name: 9. رفع الصورة الناتجة (vendor_boot.img) كـ Artifact
+      - name: 10. رفع الصورة الناتجة (vendor_boot.img) كـ Artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
@@ -163,7 +270,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: 10. رفع سجل البناء (build.log) عند الفشل
+      - name: 11. رفع سجل البناء (build.log) عند الفشل
         if: failure()
         uses: actions/upload-artifact@v4
         with:
