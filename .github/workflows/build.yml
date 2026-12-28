@@ -10,7 +10,12 @@ on:
       device_tree_branch:
         description: 'Your Device Tree Branch'
         required: true
-        default: 'main'
+        default: 'A16'
+  push:
+    branches:
+      - A16
+    paths:
+      - '.github/workflows/build.yml'
 
 jobs:
   build:
@@ -40,13 +45,13 @@ jobs:
         run: |
           mkdir -p ~/recovery
           cd ~/recovery
-          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b ${{ github.event.inputs.sync_branch }}
+          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b ${{ github.event.inputs.sync_branch || 'twrp-12.1' }}
           repo sync -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
 
       - name: Clone Device Tree
         run: |
           cd ~/recovery
-          git clone https://github.com/${{ github.repository }}.git -b ${{ github.event.inputs.device_tree_branch }} device/xiaomi/malachite
+          git clone https://github.com/${{ github.repository }}.git -b ${{ github.event.inputs.device_tree_branch || 'A16' }} device/xiaomi/malachite
 
       - name: Build Vendor Boot Image
         run: |
