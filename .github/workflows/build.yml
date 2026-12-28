@@ -6,12 +6,12 @@ on:
       clean_build:
         description: 'تنظيف مجلد out قبل البناء (true/false)'
         required: false
-        default: 'false'
+        default: false
         type: boolean
       auto_fetch_missing_deps:
         description: 'تحديث قاعدة apt-file وفحص المكتبات الناقصة تلقائياً'
         required: false
-        default: 'true'
+        default: true
         type: boolean
 
 env:
