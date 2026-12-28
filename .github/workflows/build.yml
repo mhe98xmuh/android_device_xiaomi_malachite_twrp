@@ -1,3 +1,14 @@
+ccache: error: Failed to create directory /home/runner/.ccache/tmp: Read-only file system
+```[span_2](start_span)[span_2](end_span)
+
+السبب أن **`ninja` في Android/Soong يعزل عمليات الترجمة داخل بيئة `nsjail` (ملفات للقراءة فقط)**، ولذلك لا يستطيع `ccache` الكتابة في `/home/runner/.ccache/tmp` أثناء الترجمة[span_3](start_span)[span_3](end_span).
+
+### الحل المباشر
+في ملف `.github/workflows/build.yml`، **أوقف `ccache` (`USE_CCACHE: 0`)** وأزل خطوة استرجاع `actions/cache@v4` الخاصة به (لأن `USE_CCACHE: 0` هو الأنظف والأسرع على GitHub Actions مع البناء المعزول ويمنع خطأ `Read-only file system` تماماً).
+
+إليك ملف **`.github/workflows/build.yml`** كاملاً ومعدّلاً ليبدأ البناء تلقائياً على فرع **`A16`** مع الاحتفاظ بجميع التعديلات التلقائية السابقة:
+
+```yaml
 name: Build TWRP for Xiaomi malachite (MT6878)
 
 on:
@@ -30,10 +41,7 @@ env:
   WORKDIR: /home/runner/twrp
 
   # === ضبط استهلاك الموارد ===
-  USE_CCACHE: 1
-  CCACHE_EXEC: /usr/bin/ccache
-  CCACHE_DIR: /home/runner/.ccache
-  CCACHE_MAXSIZE: 4G
+  USE_CCACHE: 0
   LC_ALL: C
   ALLOW_MISSING_DEPENDENCIES: true
 
@@ -69,7 +77,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl flex g++-multilib gcc-multilib git git-lfs \
+            bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs \
             gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev \
             libelf-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev \
             libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc \
@@ -81,15 +89,7 @@ jobs:
         run: |
           sudo apt-file update || true
 
-      - name: 4. استرجاع ذاكرة ccache لتسريع البناء وتقليل الحمل
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-malachite-${{ hashFiles('.github/workflows/build.yml') }}
-          restore-keys: |
-            ccache-malachite-
-
-      - name: 5. تثبيت أداة repo ومزامنة السورس (--depth=1 لتوفير المساحة والوقت)
+      - name: 4. تثبيت أداة repo ومزامنة السورس (--depth=1 لتوفير المساحة والوقت)
         run: |
           mkdir -p ~/bin ${{ env.WORKDIR }}
           curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
@@ -103,14 +103,14 @@ jobs:
           repo init --depth=1 -u "${{ env.MANIFEST_URL }}" -b "${{ env.MANIFEST_BRANCH }}" --groups=all,-notdefault,-mips,-darwin,-x86
           repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j$(nproc)
 
-      - name: 6. جلب شجرة الجهاز (device/xiaomi/malachite)
+      - name: 5. جلب شجرة الجهاز (device/xiaomi/malachite)
         run: |
           mkdir -p ${{ env.WORKDIR }}/device/${{ env.VENDOR }}
           rm -rf ${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}
           git clone --depth=1 -b "${{ env.DEVICE_TREE_BRANCH }}" "${{ env.DEVICE_TREE_URL }}" \
             "${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}"
 
-      - name: 7. فحص الشجرة وتطبيق التعديلات التلقائية للتوافق مع twrp-12.1
+      - name: 6. فحص الشجرة وتطبيق التعديلات التلقائية للتوافق مع twrp-12.1
         run: |
           TREE="${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}"
           cd "$TREE"
@@ -133,12 +133,11 @@ jobs:
           echo "=== ضبط PRODUCT_SHIPPING_API_LEVEL ليتوافق مع SDK 32 ==="
           grep -rl "PRODUCT_SHIPPING_API_LEVEL" . | xargs -r sed -i 's/PRODUCT_SHIPPING_API_LEVEL[[:space:]]*:=[[:space:]]*3[3-9]/PRODUCT_SHIPPING_API_LEVEL := 32/g'
 
-      - name: 8. بدء البناء مع تسجيل كامل للأخطاء (build.log)
+      - name: 7. بدء البناء مع تسجيل كامل للأخطاء (build.log)
         id: build_step
         run: |
           cd ${{ env.WORKDIR }}
-          export CCACHE_DIR="${{ env.CCACHE_DIR }}"
-          ccache -M ${{ env.CCACHE_MAXSIZE }} || true
+          unset USE_CCACHE CCACHE_EXEC CCACHE_DIR
 
           source build/envsetup.sh
           lunch "${{ env.LUNCH_TARGET }}"
@@ -155,12 +154,12 @@ jobs:
           set -o pipefail
           mka "${{ env.BUILD_TARGET }}" -j"$JOBS" 2>&1 | tee "${{ env.WORKDIR }}/build.log"
 
-      - name: 9. تحليل تلقائي للمكتبات الناقصة في حال فشل البناء
+      - name: 8. تحليل تلقائي للمكتبات الناقصة في حال فشل البناء
         if: failure()
         run: |
           LOG="${{ env.WORKDIR }}/build.log"
           if [ ! -f "$LOG" ]; then
-            echo "لم يُعثر على build.log — راجع خطأ lunch أو dumpvars في الخطوة 8."
+            echo "لم يُعثر على build.log — راجع خطأ lunch أو dumpvars في الخطوة 7."
             exit 0
           fi
 
@@ -179,7 +178,7 @@ jobs:
             echo "لم يتم رصد نقص مباشر في مكتبات النظام (.h / .so). راجع build.log."
           fi
 
-      - name: 10. رفع الصورة الناتجة (vendor_boot.img) كـ Artifact
+      - name: 9. رفع الصورة الناتجة (vendor_boot.img) كـ Artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
@@ -191,7 +190,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: 11. رفع سجل البناء (build.log) عند الفشل لتشخيص أي اعتمادية ناقصة
+      - name: 10. رفع سجل البناء (build.log) عند الفشل لتشخيص أي اعتمادية ناقصة
         if: failure()
         uses: actions/upload-artifact@v4
         with:
