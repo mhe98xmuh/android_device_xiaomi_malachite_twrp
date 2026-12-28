@@ -1,14 +1,3 @@
-ccache: error: Failed to create directory /home/runner/.ccache/tmp: Read-only file system
-```[span_2](start_span)[span_2](end_span)
-
-السبب أن **`ninja` في Android/Soong يعزل عمليات الترجمة داخل بيئة `nsjail` (ملفات للقراءة فقط)**، ولذلك لا يستطيع `ccache` الكتابة في `/home/runner/.ccache/tmp` أثناء الترجمة[span_3](start_span)[span_3](end_span).
-
-### الحل المباشر
-في ملف `.github/workflows/build.yml`، **أوقف `ccache` (`USE_CCACHE: 0`)** وأزل خطوة استرجاع `actions/cache@v4` الخاصة به (لأن `USE_CCACHE: 0` هو الأنظف والأسرع على GitHub Actions مع البناء المعزول ويمنع خطأ `Read-only file system` تماماً).
-
-إليك ملف **`.github/workflows/build.yml`** كاملاً ومعدّلاً ليبدأ البناء تلقائياً على فرع **`A16`** مع الاحتفاظ بجميع التعديلات التلقائية السابقة:
-
-```yaml
 name: Build TWRP for Xiaomi malachite (MT6878)
 
 on:
@@ -29,7 +18,6 @@ on:
         type: boolean
 
 env:
-  # === إعدادات المشروع — عدّلها حسب مستودعك ===
   DEVICE: malachite
   VENDOR: xiaomi
   MANIFEST_URL: https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git
@@ -39,9 +27,6 @@ env:
   LUNCH_TARGET: twrp_malachite-eng
   BUILD_TARGET: vendorbootimage
   WORKDIR: /home/runner/twrp
-
-  # === ضبط استهلاك الموارد ===
-  USE_CCACHE: 0
   LC_ALL: C
   ALLOW_MISSING_DEPENDENCIES: true
 
@@ -51,7 +36,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: 1. تنظيف المساحة وتجهيز الذاكرة الافتراضية (منع استنزاف الموارد)
+      - name: 1. تنظيف المساحة وتجهيز الذاكرة الافتراضية
         run: |
           echo "=== المساحة قبل التنظيف ==="
           df -h
@@ -62,7 +47,6 @@ jobs:
           sudo rm -rf /usr/local/share/boost
           sudo docker image prune -af || true
 
-          # تفعيل Swap إضافي بحجم 4GB لتفادي قتل العمليات (OOM Kill) عند الربط
           sudo swapoff -a || true
           sudo fallocate -l 4G /swapfile_extra
           sudo chmod 600 /swapfile_extra
@@ -73,7 +57,7 @@ jobs:
           df -h
           free -h
 
-      - name: 2. تثبيت جميع حزم ومكتبات البناء الأساسية
+      - name: 2. تثبيت حزم ومكتبات البناء الأساسية (بدون ccache)
         run: |
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -85,11 +69,11 @@ jobs:
             device-tree-compiler cpio patchelf aria2 jq pkg-config file apt-file
 
       - name: 3. تهيئة قاعدة apt-file لجلب أي مكتبة ناقصة عند الشك
-        if: ${{ github.event.inputs.auto_fetch_missing_deps != 'false' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.auto_fetch_missing_deps != false }}
         run: |
           sudo apt-file update || true
 
-      - name: 4. تثبيت أداة repo ومزامنة السورس (--depth=1 لتوفير المساحة والوقت)
+      - name: 4. تثبيت أداة repo ومزامنة السورس (--depth=1)
         run: |
           mkdir -p ~/bin ${{ env.WORKDIR }}
           curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
@@ -114,30 +98,22 @@ jobs:
         run: |
           TREE="${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}"
           cd "$TREE"
-          echo "=== ملفات الشجرة الأساسية ==="
           ls -la
 
-          for f in AndroidProducts.mk BoardConfig.mk device.mk; do
-            if [ ! -f "$f" ]; then
-              echo "::warning::الملف $f غير موجود في جذر شجرة الجهاز — تأكد من مساره."
-            fi
-          done
-
-          # 1. معالجة خطأ عدم وجود compression_with_xor.mk على فرع twrp-12.1
           if [ ! -f "${{ env.WORKDIR }}/build/make/target/product/virtual_ab_ota/compression_with_xor.mk" ]; then
             echo "=== إصلاح استدعاء virtual_ab_ota/compression_with_xor.mk ==="
             grep -rl "compression_with_xor.mk" . | xargs -r sed -i 's|virtual_ab_ota/compression_with_xor\.mk|virtual_ab_ota.mk|g'
           fi
 
-          # 2. معالجة تعارض PRODUCT_SHIPPING_API_LEVEL (34+) مع BOARD_SYSTEMSDK_VERSIONS (32)
           echo "=== ضبط PRODUCT_SHIPPING_API_LEVEL ليتوافق مع SDK 32 ==="
           grep -rl "PRODUCT_SHIPPING_API_LEVEL" . | xargs -r sed -i 's/PRODUCT_SHIPPING_API_LEVEL[[:space:]]*:=[[:space:]]*3[3-9]/PRODUCT_SHIPPING_API_LEVEL := 32/g'
 
-      - name: 7. بدء البناء مع تسجيل كامل للأخطاء (build.log)
+      - name: 7. بدء البناء مع تعطيل ccache بشكل قاطع وتسجيل build.log
         id: build_step
         run: |
           cd ${{ env.WORKDIR }}
           unset USE_CCACHE CCACHE_EXEC CCACHE_DIR
+          export CCACHE_DISABLE=1
 
           source build/envsetup.sh
           lunch "${{ env.LUNCH_TARGET }}"
@@ -146,7 +122,6 @@ jobs:
             mka clean
           fi
 
-          # تقليل عدد المهام لتفادي نفاد الذاكرة
           JOBS=$(nproc)
           [ "$JOBS" -gt 2 ] && JOBS=$((JOBS - 1)) || JOBS=1
           echo "بدء البناء باستخدام $JOBS مسار/مسارات..."
@@ -163,12 +138,10 @@ jobs:
             exit 0
           fi
 
-          echo "=== البحث عن ملفات ترويسة (.h) أو مكتبات (.so) ناقصة ==="
           grep -Eo "fatal error: [^:]+: No such file or directory|cannot find -l[^ ]+|error while loading shared libraries: [^:]+" "$LOG" | sort -u > /tmp/missing_deps.txt || true
 
           if [ -s /tmp/missing_deps.txt ]; then
             cat /tmp/missing_deps.txt
-            echo "=== اقتراح الحزم المقابلة عبر apt-file ==="
             while IFS= read -r line; do
               target=$(echo "$line" | sed -E 's/.*fatal error: ([^:]+):.*/\1/; s/.*cannot find -l([^ ]+).*/lib\1.so/; s/.*shared libraries: ([^:]+):.*/\1/')
               echo "-> البحث عن: $target"
@@ -190,7 +163,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: 10. رفع سجل البناء (build.log) عند الفشل لتشخيص أي اعتمادية ناقصة
+      - name: 10. رفع سجل البناء (build.log) عند الفشل
         if: failure()
         uses: actions/upload-artifact@v4
         with:
