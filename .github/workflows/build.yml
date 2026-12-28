@@ -53,12 +53,25 @@ jobs:
           cd ~/recovery
           git clone https://github.com/${{ github.repository }}.git -b ${{ github.event.inputs.device_tree_branch || 'A16' }} device/xiaomi/malachite
 
+      - name: Set Default Language to English
+        run: |
+          sed -i 's/TW_DEFAULT_LANGUAGE := id/TW_DEFAULT_LANGUAGE := en/g' ~/recovery/device/xiaomi/malachite/BoardConfig.mk
+          grep "TW_DEFAULT_LANGUAGE" ~/recovery/device/xiaomi/malachite/BoardConfig.mk
+
+      - name: Apply Device Tree Patches
+        run: |
+          cd ~/recovery/bootable/recovery
+          for p in ~/recovery/device/xiaomi/malachite/patches/*.patch; do
+            echo "Applying patch: $p"
+            git apply --check "$p" && git apply "$p" || echo "Patch skipped or already applied: $p"
+          done
+
       - name: Build Vendor Boot Image
         run: |
           cd ~/recovery
           source build/envsetup.sh
           export ALLOW_MISSING_DEPENDENCIES=true
-          lunch twrp_malachite-eng
+          lunch twrp_malachite-ap2a-eng || lunch twrp_malachite-ap1a-eng || lunch twrp_malachite-trunk_staging-eng
           mka vendorbootimage -j$(nproc --all)
 
       - name: Upload Built vendor_boot.img
