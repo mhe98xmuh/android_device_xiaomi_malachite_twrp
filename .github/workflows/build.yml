@@ -110,7 +110,7 @@ jobs:
           git clone --depth=1 -b "${{ env.DEVICE_TREE_BRANCH }}" "${{ env.DEVICE_TREE_URL }}" \
             "${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}"
 
-      - name: 7. فحص الشجرة ومعالجة تعارض compression_with_xor.mk تلقائياً
+      - name: 7. فحص الشجرة وتطبيق التعديلات التلقائية للتوافق مع twrp-12.1
         run: |
           TREE="${{ env.WORKDIR }}/device/${{ env.VENDOR }}/${{ env.DEVICE }}"
           cd "$TREE"
@@ -123,11 +123,15 @@ jobs:
             fi
           done
 
-          # معالجة خطأ عدم وجود compression_with_xor.mk على فرع twrp-12.1
+          # 1. معالجة خطأ عدم وجود compression_with_xor.mk على فرع twrp-12.1
           if [ ! -f "${{ env.WORKDIR }}/build/make/target/product/virtual_ab_ota/compression_with_xor.mk" ]; then
-            echo "=== إصلاح استدعاء virtual_ab_ota/compression_with_xor.mk ليتوافق مع twrp-12.1 ==="
+            echo "=== إصلاح استدعاء virtual_ab_ota/compression_with_xor.mk ==="
             grep -rl "compression_with_xor.mk" . | xargs -r sed -i 's|virtual_ab_ota/compression_with_xor\.mk|virtual_ab_ota.mk|g'
           fi
+
+          # 2. معالجة تعارض PRODUCT_SHIPPING_API_LEVEL (34+) مع BOARD_SYSTEMSDK_VERSIONS (32)
+          echo "=== ضبط PRODUCT_SHIPPING_API_LEVEL ليتوافق مع SDK 32 ==="
+          grep -rl "PRODUCT_SHIPPING_API_LEVEL" . | xargs -r sed -i 's/PRODUCT_SHIPPING_API_LEVEL[[:space:]]*:=[[:space:]]*3[3-9]/PRODUCT_SHIPPING_API_LEVEL := 32/g'
 
       - name: 8. بدء البناء مع تسجيل كامل للأخطاء (build.log)
         id: build_step
