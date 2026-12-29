@@ -63,7 +63,13 @@ jobs:
           cd ~/twrp
           rm -rf device/xiaomi/malachite
           git clone --depth=1 -b A16 https://github.com/mytiantian001/android_device_xiaomi_malachite_twrp.git device/xiaomi/malachite
-
+      - name: Patch ndk_platform to ndk for TWRP 14.1
+        run: |
+          cd ~/twrp
+          echo "Searching for ndk_platform references..."
+          grep -rn "ndk_platform" device/xiaomi/malachite/ bootable/recovery/ || true
+          find device/xiaomi/malachite/ bootable/recovery/ -type f \( -name "*.mk" -o -name "*.bp" \) \
+            -exec sed -i 's/-ndk_platform/-ndk/g' {} +
       - name: Build vendor_boot.img
         run: |
           cd ~/twrp
