@@ -1,15 +1,20 @@
-name: Build TWRP A16 (malachite)
+name: Build & Repack TWRP A16 (malachite)
 
 on:
   workflow_dispatch:
 
 jobs:
   build:
-    name: Build TWRP 14.1 for malachite
+    name: Build TWRP 14.1 + Repack Stock Ramdisk
     runs-on: ubuntu-22.04
     timeout-minutes: 240
 
     steps:
+      - name: Checkout User Repo (for platform_ramdisk.bin)
+        uses: actions/checkout@v4
+        with:
+          path: user_repo
+
       - name: Maximize Build Space
         run: |
           df -h
@@ -19,10 +24,10 @@ jobs:
 
       - name: Add 16GB Swap Space
         run: |
-          sudo fallocate -l 16G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo fallocate -l 16G /swapfile2
+          sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2
+          sudo swapon /swapfile2
           free -h
 
       - name: Install Dependencies
@@ -51,7 +56,7 @@ jobs:
           mkdir -p ~/twrp
           cd ~/twrp
           repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-14.1
-          repo sync -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+          repo sync -j8 --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
 
       - name: Clone Device Tree (mytiantian001 - A16)
         run: |
@@ -65,25 +70,61 @@ jobs:
           source build/envsetup.sh
           export ALLOW_MISSING_DEPENDENCIES=true
           lunch twrp_malachite-ap2a-eng || lunch twrp_malachite-eng
-          mka vendorbootimage -j2
+          mka vendorbootimage -j4
 
-      - name: Verify Output Image
+      - name: Repack vendor_boot.img with Stock platform_ramdisk.bin
         run: |
-          IMG_PATH=~/twrp/out/target/product/malachite/vendor_boot.img
-          if [ ! -f "$IMG_PATH" ]; then
-            echo "ERROR: vendor_boot.img not found!"
+          set -e
+          STOCK_BIN=$(find "${{ github.workspace }}/user_repo" -type f -name "platform_ramdisk.bin" | head -n 1)
+          if [ -z "$STOCK_BIN" ]; then
+            echo "ERROR: platform_ramdisk.bin not found in repository!"
             exit 1
           fi
-          SIZE=$(stat -c%s "$IMG_PATH")
-          echo "vendor_boot.img size: $SIZE bytes"
-          if [ "$SIZE" -gt 67108864 ]; then
-            echo "WARNING: Image exceeds 64MB (67108864 bytes)!"
-          fi
-          ls -lh "$IMG_PATH"
+          echo "Found stock ramdisk: $STOCK_BIN"
 
-      - name: Upload vendor_boot.img Artifact
+          RAW_IMG=~/twrp/out/target/product/malachite/vendor_boot.img
+          UNPACK_TOOL=~/twrp/system/tools/mkbootimg/unpack_bootimg.py
+          MKBOOT_TOOL=~/twrp/system/tools/mkbootimg/mkbootimg.py
+
+          mkdir -p ~/repack/unpacked
+          python3 "$UNPACK_TOOL" \
+            --boot_img "$RAW_IMG" \
+            --out ~/repack/unpacked \
+            --format=mkbootimg -0 > ~/repack/args.null
+
+          if [ ! -f ~/repack/unpacked/vendor_ramdisk00 ]; then
+            echo "ERROR: vendor_ramdisk00 not found after unpacking!"
+            ls -la ~/repack/unpacked
+            exit 1
+          fi
+
+          cp "$STOCK_BIN" ~/repack/unpacked/vendor_ramdisk00
+
+          xargs -0 -a ~/repack/args.null python3 "$MKBOOT_TOOL" \
+            --vendor_boot ~/repack/vendor_boot_repacked.img
+
+          cp "$RAW_IMG" ~/repack/vendor_boot_raw.img
+
+      - name: Verify Output Images
+        run: |
+          for IMG in ~/repack/vendor_boot_repacked.img ~/repack/vendor_boot_raw.img; do
+            if [ ! -f "$IMG" ]; then
+              echo "ERROR: Missing $IMG"
+              exit 1
+            fi
+            SIZE=$(stat -c%s "$IMG")
+            echo "$(basename "$IMG"): $SIZE bytes"
+            if [ "$SIZE" -gt 67108864 ]; then
+              echo "WARNING: $(basename "$IMG") exceeds 64MB (67108864 bytes)!"
+            fi
+          done
+          ls -lh ~/repack/*.img
+
+      - name: Upload Repacked & Raw Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: twrp-malachite-A16-vendor_boot
-          path: ~/twrp/out/target/product/malachite/vendor_boot.img
+          name: twrp-malachite-A16-vendor_boot-images
+          path: |
+            ~/repack/vendor_boot_repacked.img
+            ~/repack/vendor_boot_raw.img
           retention-days: 7
