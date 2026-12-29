@@ -17,6 +17,14 @@ jobs:
           sudo docker system prune -af || true
           df -h
 
+      - name: Add 16GB Swap Space
+        run: |
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Install Dependencies
         run: |
           sudo apt-get update -y
@@ -57,7 +65,7 @@ jobs:
           source build/envsetup.sh
           export ALLOW_MISSING_DEPENDENCIES=true
           lunch twrp_malachite-ap2a-eng || lunch twrp_malachite-eng
-          mka vendorbootimage -j$(nproc --all)
+          mka vendorbootimage -j2
 
       - name: Verify Output Image
         run: |
